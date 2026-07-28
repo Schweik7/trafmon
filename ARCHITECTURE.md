@@ -48,42 +48,51 @@ trafmon 是一个 Rust + Tauri v2 的 Windows 桌面悬浮窗。
 ### `src/lib.rs` —— 入口、命令、托盘
 - 在 `run()` 中 `manage(Mutex<MonitorState>)`，注册命令，并在 `setup()` 中构建系统托盘。
 - **命令**（`#[tauri::command]`，经 `generate_handler!` 注册）：
-  - `get_net_stats() -> NetStats`
-  - `get_net_processes() -> NetProcInfo`
   - `set_interface(name)`
-  - `show_detail()` / `hide_detail()`
+  - `show_detail()` / `hide_detail()` / `place_detail(width, height)`
+  - `set_language(lang)`
+- **采样线程**（`spawn_sampler`）：在 `setup()` 末尾起一个专用线程，按 `SAMPLE_INTERVAL`（1 秒，绝对 deadline 调度）依次调用 `refresh_net` / `refresh_net_processes`，把结果 `emit` 为 `net-stats` / `net-procs`。
+  - **为什么不让前端轮询**：Chromium 会节流未聚焦窗口（主控件）和隐藏窗口（详情窗，大部分时间隐藏）的 timer，随后把积压的回调成串补发；字节增量因此一阵一阵到达，读数在接近零和数秒的尖峰之间跳。由 Rust 掌握节奏后间隔稳定，且 `MonitorState` 会用实测间隔归一化，残余抖动自然抵消。
 - **托盘菜单**（`setup` 内构建）：显示/隐藏、`网卡` 子菜单（每个网卡一个 `CheckMenuItem`）、`不透明度` 子菜单（100/85/70/50%）、切换主题、退出。
   - `on_menu_event` 按菜单项 id 分发：`quit`→`app.exit`；`toggle`→显示/隐藏 main；`theme`→`emit("toggle-theme")`；`nic:<name>`→`set_interface` 并更新勾选；`opacity:<pct>`→`emit("set-opacity", pct/100)` 并更新勾选。
   - `on_tray_icon_event` 左键→显示 main 窗口。
 
 ### `src/monitor.rs` —— 网卡吞吐量与每进程速率
-- `MonitorState` 持有：`sysinfo::System`、`Networks`、当前选中网卡、上一轮收发计数、`NetProc` 句柄、上一轮每进程累计计数与采样时间戳。
-- `refresh_net()`：刷新网卡，对选中网卡用 `bps_delta(prev, cur)` 算出每秒上/下行字节，返回 `NetStats { interface, upload_bps, download_bps, interfaces }`。
-- `refresh_net_processes()`：若 ETW 不可用返回 `available:false`；否则对 `NetProc` 的累计计数取快照，按时间差算每 PID 速率，用 sysinfo 映射 PID→进程名，`top_net_procs(5)` 取前 5，返回 `NetProcInfo { available, interface, procs:[{name, up_bps, down_bps}] }`。
-- **纯函数（带单元测试）**：`bps_delta`（`saturating_sub` 防计数器回绕）、`pick_default_iface`（优先 Wi-Fi 关键字，其次非回环，再次第一个）、`top_net_procs`（按上+下行合计降序取前 N）。
+- `MonitorState` 持有：`sysinfo::System`、`Networks`、当前选中网卡、上一轮收发计数与采样时间戳、`NetProc` 句柄、ETW 心跳状态。
+- `refresh_net()`：刷新网卡，对选中网卡用 `bps_delta(prev, cur)` 取字节增量，再用 `per_sec(delta, dt)` 除以**实测采样间隔**换算成字节/秒，返回 `NetStats { interface, upload_bps, download_bps, interfaces }`。
+- `refresh_net_processes()`：若 ETW 不可用返回 `available:false`；否则向 `NetProc` 要一段**固定的墙钟窗口**——`[now - DELIVERY_LAG_MS - RATE_WINDOW_MS, now - DELIVERY_LAG_MS)`，即 1.25~2.25 秒前的那一秒——内每 PID 的字节数，除以窗口长度得速率，用 sysinfo 映射 PID→进程名，`top_net_procs(5)` 取前 5。
+  - **为什么要回退 `DELIVERY_LAG_MS`**：ETW 每秒才投递一批事件（`FlushTimer` 的最小值），批内事件年龄跨 0~1 秒（用 `examples/rate_probe.rs` 实测）。窗口必须落在「已经送达」的时间段上；1.25 s 覆盖实测最大延迟并留余量。因为字节是按事件自身时间戳归集的，窗口对应的永远是同一段真实时间，与哪一批把它带来无关。
+- **纯函数（带单元测试）**：`bps_delta`（`saturating_sub` 防计数器回绕）、`per_sec`（按实测间隔归一化，采样被拉长/缩短时不会读成尖峰或塌陷）、`pick_default_iface`（优先 Wi-Fi 关键字，其次非回环，再次第一个）、`top_net_procs`（按上+下行合计降序取前 N）。
 
 ### `src/netproc.rs` —— ETW 每进程网络采集
-- `NetProc { counts: Arc<Mutex<HashMap<pid,(sent,recv)>>>, available: Arc<AtomicBool> }`。
-- `start()` 在专用线程上：构建 `ferrisetw` Provider（`Microsoft-Windows-Kernel-Network`，GUID `7DD42A49-…`），用**进程唯一**的会话名 `Trafmon-NetProc-<pid>`（ETW 会话会在进程被强杀后残留，固定名会撞 `AlreadyExist`）启动 `UserTrace::start_and_process()`；回调里按 `event_id` 判方向（发送 10/26/42/58，接收 11/27/43/59），解析 `size` 与 `PID` 字段累加到 `counts`。线程随后 `park()` 持有 trace 直到进程结束。
+- `NetProc { rings: Arc<Mutex<HashMap<pid, [Bucket; 16]>>>, available, events_seen, stop }`。
+- **按事件时间戳分桶**：每个 PID 一个 16 格环形缓冲，每格 `BUCKET_MS`（250 ms）宽，共 4 秒历史。桶下标 = 事件的 FILETIME ÷ 250 ms，格内存 `index` 以便识别「这一格已被下一轮复用」。回调把字节记到**事件自己发生的那一刻**所属的格子，而不是回调运行的时刻。
+  - **为什么必须这样**：ETW 每秒批量投递一次，一批里混着 0~1 秒内发生的事件。若按到达时刻计数，整整一秒的流量会全部落进「恰好接住这次 flush」的那个采样区间，而采样周期同样是 1 秒——两个 1 秒节奏一旦相位漂移，读数就在 0 和 2 倍之间跳。
+  - `totals_in(from, to)` 在锁内直接求和返回窗口内有流量的 PID，不再克隆整张表（旧的累计计数版本在长时间运行后克隆变慢，会拖住 IPC 并饿死 ETW 回调）。`retain_pids` 仍按存活 PID 剪枝。
+- `start()` 在专用线程上：构建 `ferrisetw` Provider（`Microsoft-Windows-Kernel-Network`，GUID `7DD42A49-…`），启动前先用 `logman` 清理残留的同名会话（ETW 会话会在进程被强杀后残留，且单个 provider 最多 8 个并发 enable），再 `UserTrace::start_and_process()`；回调里按 `event_id` 判方向（发送 10/26/42/58，接收 11/27/43/59），解析 `size` 与 `PID` 字段落桶。线程随后轮询 `stop` 标志持有 trace，以便心跳检测能重建会话。
 - **管理员权限**：开启实时 ETW 会话需管理员；非管理员下 `start_and_process` 返回「拒绝访问」，`available` 保持 false，前端据此提示。
 
 ## 4. 前端
 
 - 两个页面共用 `style.css`：内含 `[data-theme=dark|light]` 的 CSS 变量（含 `--up` 蓝 / `--down` 绿），主控件的网格布局，以及详情弹窗样式。
-- `main.js`（main 窗口）：每秒 `get_net_stats` 刷新两行；右键切主题并 `listen('toggle-theme')`；开机读取并 `listen('set-opacity')` 应用不透明度（存 `localStorage`）；左键 `startDragging` 拖动；中键切换网卡；`mouseenter/leave` 调 `show_detail/hide_detail`。
-- `tooltip.js`（detail 窗口）：每秒 `get_net_processes` 渲染带色进程行（↑ 蓝、↓ 绿），按内容 `setSize` 自适应高度；通过 `localStorage` + 事件与主窗口共享主题/不透明度。
+- `main.js`（main 窗口）：`listen('net-stats')` 刷新两行；右键切主题并 `listen('toggle-theme')`；开机读取并 `listen('set-opacity')` 应用不透明度（存 `localStorage`）；左键 `startDragging` 拖动；中键切换网卡；`mouseenter/leave` 调 `show_detail/hide_detail`。
+- `tooltip.js`（detail 窗口）：`listen('net-procs')` 渲染带色进程行（↑ 蓝、↓ 绿），按内容 `setSize` 自适应高度。窗口隐藏时 `scrollHeight` 无意义，故隐藏期间只更新 DOM 不改尺寸，靠 `visibilitychange` 在重新显示时补一次 resize。通过 `localStorage` + 事件与主窗口共享主题/不透明度。
+- **前端不再自己起 timer 轮询**，原因见 §3 的 `spawn_sampler`。
 - **跨窗口共享**：两个窗口同源，`localStorage` 共享；主题/不透明度通过后端 `emit` 的全局事件 `toggle-theme` / `set-opacity` 同步到两个窗口。
 
 ## 5. IPC 一览
 
 | 方向 | 名称 | 载荷 |
 | --- | --- | --- |
-| 前端→后端（命令） | `get_net_stats` | → `NetStats` |
-| 前端→后端 | `get_net_processes` | → `NetProcInfo` |
-| 前端→后端 | `set_interface` | `{ name }` |
+| 前端→后端（命令） | `set_interface` | `{ name }` |
 | 前端→后端 | `show_detail` / `hide_detail` | — |
+| 前端→后端 | `place_detail` | `{ width, height }`（逻辑像素） |
+| 前端→后端 | `set_language` | `{ lang }`（`"zh"` / `"en"`） |
+| 后端→前端（事件） | `net-stats` | `NetStats`，采样线程每秒推送 |
+| 后端→前端（事件） | `net-procs` | `NetProcInfo`，采样线程每秒推送 |
 | 后端→前端（事件） | `toggle-theme` | — |
 | 后端→前端（事件） | `set-opacity` | `f64`（0–1） |
+| 后端→前端（事件） | `set-lang` | `"zh"` / `"en"` |
 
 ## 6. 权限（capabilities）
 
@@ -93,6 +102,9 @@ trafmon 是一个 Rust + Tauri v2 的 Windows 桌面悬浮窗。
 
 - 开发：`pnpm dev`（= `cargo tauri dev`）。前端为静态文件，改动 HTML/CSS/JS 需重载窗口；改 Rust 会由 watcher 自动重编并重启。
 - 测试：`cd src-tauri && cargo test`。
+- **速率抖动诊断**（`src-tauri/examples/`，均需管理员）：
+  - `cargo run --example rate_probe` —— 每 200 ms 并排打印网卡计数器增量、ETW 到达字节数、以及事件年龄（`lag_min`/`lag_max`）。用来判断抖动来自数据源、ETW 批量投递、还是采样节奏。
+  - `cargo run --example proc_rates` —— 直接驱动真实的 `MonitorState`，每秒打印两个窗口会显示的数值。
 - 发布：`pnpm build`（= `cargo tauri build`），产物在 `src-tauri/target/release/bundle/`。
 - **看进程网速需管理员**：以管理员身份启动可执行文件，否则详情窗提示需要权限。
 - 注意：运行中的可执行文件会锁定自身（Windows），重新构建/运行前需先退出（托盘 → 退出）。

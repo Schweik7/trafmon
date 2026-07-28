@@ -69,23 +69,18 @@ function fmtSpeed(bps) {
   return { v: (mb / 1024).toFixed(1), u: 'GB/s' };
 }
 
-// ── Poll network speed every second ──
-async function pollNet() {
-  try {
-    const stats = await invoke('get_net_stats');
-    const up = fmtSpeed(stats.upload_bps);
-    const down = fmtSpeed(stats.download_bps);
-    upVal.textContent = up.v;
-    upUnit.textContent = up.u;
-    downVal.textContent = down.v;
-    downUnit.textContent = down.u;
+// ── Network speed, pushed once per second by the Rust sampler ──
+// Not a local timer: Chromium throttles timers in an unfocused window and then
+// fires the backlog at once, which made the readings arrive in clumps.
+listen('net-stats', (e) => {
+  const stats = e.payload;
+  const up = fmtSpeed(stats.upload_bps);
+  const down = fmtSpeed(stats.download_bps);
+  upVal.textContent = up.v;
+  upUnit.textContent = up.u;
+  downVal.textContent = down.v;
+  downUnit.textContent = down.u;
 
-    currentIface = stats.interface;
-    allIfaces = stats.interfaces;
-  } catch (e) {
-    console.error('net poll error', e);
-  }
-  setTimeout(pollNet, 1000);
-}
-
-pollNet();
+  currentIface = stats.interface;
+  allIfaces = stats.interfaces;
+});

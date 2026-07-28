@@ -14,7 +14,7 @@ use ferrisetw::EventRecord;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Microsoft-Windows-Kernel-Network
 const KERNEL_NETWORK_GUID: &str = "7DD42A49-5329-4832-8DFD-43D979153A88";
@@ -25,12 +25,53 @@ const SESSION_NAME: &str = "Trafmon-NetProc";
 const SEND_IDS: [u16; 4] = [10, 26, 42, 58];
 const RECV_IDS: [u16; 4] = [11, 27, 43, 59];
 
-/// Cumulative (sent, received) bytes per PID since the trace started.
-pub type Counts = Arc<Mutex<HashMap<u32, (u64, u64)>>>;
+/// Width of one accumulation bucket, in milliseconds.
+///
+/// Bytes are filed by the *event's own* timestamp rather than by when the
+/// callback ran. ETW hands us one batch per second (its `FlushTimer` minimum),
+/// each holding events up to ~1 s old — measured with `examples/rate_probe.rs`.
+/// Counting by arrival would dump a whole second of traffic into whichever
+/// sample interval happened to catch the flush, so the reading alternated
+/// between zero and a multiple as the two 1 s cadences drifted in and out of
+/// phase.
+pub const BUCKET_MS: u64 = 250;
+
+/// Ring depth. Must comfortably exceed the consumer's lag plus its averaging
+/// window (see `monitor::DELIVERY_LAG_MS` / `RATE_WINDOW_MS`).
+const BUCKETS: usize = 16;
+
+/// 100 ns ticks between the FILETIME epoch (1601) and the Unix epoch (1970).
+const FILETIME_UNIX_DELTA: u64 = 11_644_473_600 * 10_000_000;
+
+/// Bytes attributed to one `BUCKET_MS` slice of time.
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    /// Which slice this holds. A mismatch with the wanted index means the slot
+    /// has been recycled and its bytes belong to an older period.
+    index: u64,
+    sent: u64,
+    recv: u64,
+}
+
+/// Per-PID ring of buckets, indexed by `bucket_index % BUCKETS`.
+type Rings = Arc<Mutex<HashMap<u32, [Bucket; BUCKETS]>>>;
+
+/// Convert a FILETIME (100 ns ticks since 1601) to a bucket index.
+fn bucket_of(filetime: u64) -> u64 {
+    filetime / (BUCKET_MS * 10_000)
+}
+
+/// "Now" as a bucket index, on the same time base as ETW event timestamps.
+pub fn now_bucket() -> u64 {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    bucket_of(FILETIME_UNIX_DELTA + unix.as_nanos() as u64 / 100)
+}
 
 #[derive(Clone)]
 pub struct NetProc {
-    counts: Counts,
+    rings: Rings,
     available: Arc<AtomicBool>,
     /// Total matched events since `start`. Monotonic; the monitor watches its
     /// delta as the ETW heartbeat.
@@ -41,8 +82,27 @@ pub struct NetProc {
 }
 
 impl NetProc {
-    pub fn counts_snapshot(&self) -> HashMap<u32, (u64, u64)> {
-        self.counts.lock().unwrap().clone()
+    /// Bytes per PID whose *event timestamps* fall in bucket range `[from, to)`.
+    ///
+    /// Summing under the lock (rather than cloning the map, as the cumulative
+    /// version used to) keeps the lock-held work proportional to live PIDs and
+    /// the returned map to PIDs that actually moved bytes in the window.
+    pub fn totals_in(&self, from: u64, to: u64) -> HashMap<u32, (u64, u64)> {
+        let rings = self.rings.lock().unwrap();
+        let mut out = HashMap::new();
+        for (&pid, ring) in rings.iter() {
+            let (mut sent, mut recv) = (0u64, 0u64);
+            for b in ring {
+                if b.index >= from && b.index < to {
+                    sent += b.sent;
+                    recv += b.recv;
+                }
+            }
+            if sent > 0 || recv > 0 {
+                out.insert(pid, (sent, recv));
+            }
+        }
+        out
     }
 
     pub fn available(&self) -> bool {
@@ -53,13 +113,13 @@ impl NetProc {
         self.events_seen.load(Ordering::Relaxed)
     }
 
-    /// Drop counts for PIDs that aren't in `live`. The map otherwise grows
+    /// Drop rings for PIDs that aren't in `live`. The map otherwise grows
     /// unbounded with every transient process that ever sent a packet, which
-    /// after long uptime makes `counts_snapshot` slow enough to back the IPC
-    /// pipeline up and freeze the tooltip.
+    /// after long uptime makes each `totals_in` sweep slow enough — while
+    /// holding the lock — to back the IPC pipeline up and freeze the tooltip.
     pub fn retain_pids(&self, live: &HashSet<u32>) {
-        let mut map = self.counts.lock().unwrap();
-        map.retain(|pid, _| live.contains(pid));
+        let mut rings = self.rings.lock().unwrap();
+        rings.retain(|pid, _| live.contains(pid));
     }
 
     /// Signal the owning thread to drop the trace and exit. Non-blocking;
@@ -101,12 +161,12 @@ fn stop_stale_sessions() {
 /// the lifetime of this `NetProc`. Returns immediately with shared handles.
 /// Call `shutdown()` to drop the trace; the kernel session ends within ~250 ms.
 pub fn start() -> NetProc {
-    let counts: Counts = Arc::new(Mutex::new(HashMap::new()));
+    let rings: Rings = Arc::new(Mutex::new(HashMap::new()));
     let available = Arc::new(AtomicBool::new(false));
     let events_seen = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    let cb_counts = counts.clone();
+    let cb_rings = rings.clone();
     let cb_available = available.clone();
     let cb_events = events_seen.clone();
     let cb_stop = stop.clone();
@@ -118,7 +178,7 @@ pub fn start() -> NetProc {
             // stay under ETW's per-provider 8-session enable limit.
             stop_stale_sessions();
 
-            let counts_cb = cb_counts.clone();
+            let rings_cb = cb_rings.clone();
             let events_cb = cb_events.clone();
             let provider = Provider::by_guid(KERNEL_NETWORK_GUID)
                 .add_callback(move |record: &EventRecord, sl: &SchemaLocator| {
@@ -140,12 +200,21 @@ pub fn start() -> NetProc {
 
                     events_cb.fetch_add(1, Ordering::Relaxed);
 
-                    let mut map = counts_cb.lock().unwrap();
-                    let entry = map.entry(pid).or_insert((0, 0));
+                    // File the bytes under the moment they were actually sent
+                    // or received, not the moment this batch reached us.
+                    let bucket = bucket_of(record.raw_timestamp().max(0) as u64);
+
+                    let mut rings = rings_cb.lock().unwrap();
+                    let ring = rings.entry(pid).or_insert([Bucket::default(); BUCKETS]);
+                    let slot = &mut ring[(bucket % BUCKETS as u64) as usize];
+                    if slot.index != bucket {
+                        // Slot still holds a period BUCKETS ago; start it over.
+                        *slot = Bucket { index: bucket, sent: 0, recv: 0 };
+                    }
                     if is_send {
-                        entry.0 += size as u64;
+                        slot.sent += size as u64;
                     } else {
-                        entry.1 += size as u64;
+                        slot.recv += size as u64;
                     }
                 })
                 .build();
@@ -178,7 +247,7 @@ pub fn start() -> NetProc {
         .ok();
 
     NetProc {
-        counts,
+        rings,
         available,
         events_seen,
         stop,

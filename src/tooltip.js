@@ -92,15 +92,16 @@ function render(info) {
   }
 }
 
-async function poll() {
-  try {
-    latest = await invoke('get_net_processes');
-    render(latest);
-    await resizeToContent();
-  } catch (e) {
-    console.error('detail poll error', e);
-  }
-  setTimeout(poll, 1000);
-}
+// Per-process rates, pushed once per second by the Rust sampler (see main.js
+// for why this isn't a local timer — doubly true here, since this window is
+// hidden most of the time and hidden windows are throttled hardest).
+listen('net-procs', async (e) => {
+  latest = e.payload;
+  render(latest);
+  // `scrollHeight` is meaningless while hidden; resize when it comes back.
+  if (!document.hidden) await resizeToContent();
+});
 
-poll();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) resizeToContent();
+});

@@ -1,9 +1,12 @@
-mod monitor;
-mod netproc;
+// Public so `examples/` can drive the real sampling path when diagnosing
+// rate-smoothness regressions.
+pub mod monitor;
+pub mod netproc;
 
-use monitor::{MonitorState, NetProcInfo, NetStats, SharedState};
+use monitor::{MonitorState, SharedState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItem, MenuItemBuilder, Submenu,
     SubmenuBuilder,
@@ -12,14 +15,41 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
-#[tauri::command]
-fn get_net_stats(state: State<'_, SharedState>) -> NetStats {
-    state.lock().unwrap().refresh_net()
-}
+/// How often both displays are sampled.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
 
-#[tauri::command]
-fn get_net_processes(state: State<'_, SharedState>) -> NetProcInfo {
-    state.lock().unwrap().refresh_net_processes()
+/// Sample on a Rust-owned cadence and push the results to both windows.
+///
+/// The frontend used to drive this with `setTimeout`, but Chromium throttles
+/// timers in windows that are unfocused (the widget) or hidden (the popup, most
+/// of the time) and then fires the backlog in a burst. Byte deltas landed in
+/// clumps, so the reading alternated between near-zero and a multi-second spike.
+/// Sampling here keeps the interval steady, and `MonitorState` divides each
+/// delta by the interval actually measured, so any residual jitter cancels out.
+fn spawn_sampler(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("sampler".into())
+        .spawn(move || loop {
+            // Absolute deadlines: a sample that runs long (the process scan can
+            // take hundreds of ms) must not push the whole cadence back.
+            let deadline = Instant::now() + SAMPLE_INTERVAL;
+
+            let stats = app.state::<SharedState>().lock().unwrap().refresh_net();
+            let _ = app.emit("net-stats", stats);
+
+            let procs = app
+                .state::<SharedState>()
+                .lock()
+                .unwrap()
+                .refresh_net_processes();
+            let _ = app.emit("net-procs", procs);
+
+            // Floor the sleep so a sample that overruns the interval can't turn
+            // this into a busy loop.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.max(Duration::from_millis(100)));
+        })
+        .ok();
 }
 
 #[tauri::command]
@@ -266,8 +296,6 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(Mutex::new(MonitorState::new()) as SharedState)
         .invoke_handler(tauri::generate_handler![
-            get_net_stats,
-            get_net_processes,
             set_interface,
             show_detail,
             hide_detail,
@@ -466,6 +494,8 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+
+            spawn_sampler(app.handle().clone());
 
             Ok(())
         })

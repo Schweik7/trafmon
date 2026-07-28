@@ -17,6 +17,17 @@ const ETW_STARVE_SAMPLES: u32 = 5;
 const ETW_WARMUP: Duration = Duration::from_secs(5);
 const ETW_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// How far behind real time the per-process rate window sits, giving ETW's
+/// batched delivery time to land. `examples/rate_probe.rs` measured one flush
+/// per second carrying events up to ~1.01 s old; 1.25 s leaves headroom without
+/// making the popup feel stale.
+const DELIVERY_LAG_MS: u64 = 1250;
+
+/// Averaging window for per-process rates. One second matches what the widget
+/// shows and is long enough that a single large RSC-coalesced event (~17 KB)
+/// doesn't dominate.
+const RATE_WINDOW_MS: u64 = 1000;
+
 #[derive(Serialize, Clone)]
 pub struct NetStats {
     pub interface: String,
@@ -46,8 +57,7 @@ pub struct MonitorState {
     prev_rx: HashMap<String, u64>,
     prev_tx: HashMap<String, u64>,
     netproc: NetProc,
-    prev_proc_counts: HashMap<u32, (u64, u64)>,
-    last_proc_sample: Instant,
+    last_net_sample: Instant,
     /// Combined up + down bps on the selected interface, captured by the most
     /// recent `refresh_net`. Used by the ETW heartbeat to decide whether
     /// "no events" means the network is idle or the trace has died.
@@ -81,8 +91,7 @@ impl MonitorState {
             prev_rx,
             prev_tx,
             netproc: netproc::start(),
-            prev_proc_counts: HashMap::new(),
-            last_proc_sample: now,
+            last_net_sample: now,
             last_iface_bps: 0,
             netproc_started_at: now,
             last_etw_restart: now,
@@ -93,6 +102,13 @@ impl MonitorState {
 
     pub fn refresh_net(&mut self) -> NetStats {
         self.networks.refresh(true);
+
+        // Normalise the counter delta by the interval actually elapsed. The
+        // sampler aims for one second, but a slow process scan can stretch it,
+        // and a raw byte delta would then read as a spike.
+        let now = Instant::now();
+        let dt = (now - self.last_net_sample).as_secs_f64().max(0.2);
+        self.last_net_sample = now;
 
         let interfaces: Vec<String> = self.networks.iter().map(|(n, _)| n.clone()).collect();
 
@@ -107,7 +123,7 @@ impl MonitorState {
                 let down = bps_delta(*self.prev_rx.get(name).unwrap_or(&rx), rx);
                 self.prev_rx.insert(name.clone(), rx);
                 self.prev_tx.insert(name.clone(), tx);
-                (up, down)
+                (per_sec(up, dt), per_sec(down, dt))
             })
             .unwrap_or((0, 0));
 
@@ -135,29 +151,30 @@ impl MonitorState {
             };
         }
 
-        let now = Instant::now();
-        let dt = (now - self.last_proc_sample).as_secs_f64().max(0.001);
-        self.last_proc_sample = now;
-
-        // Refresh the live PID set *before* touching the cumulative counts,
-        // then prune the counts map *before* snapshotting it. cb_counts would
-        // otherwise grow with every transient process that ever sent a packet;
-        // after long uptime the snapshot clone got slow enough — while
-        // holding the counts mutex — to back up the IPC pipeline and starve
-        // the ETW callback (visible as a frozen tooltip on hover). Doing the
-        // retain first keeps the lock-held work bounded and the clone tiny.
+        // Refresh the live PID set *before* reading the rings, and prune with
+        // it first. The ring map would otherwise grow with every transient
+        // process that ever sent a packet; after long uptime the per-sample
+        // sweep got slow enough — while holding the ring mutex — to back up
+        // the IPC pipeline and starve the ETW callback (visible as a frozen
+        // tooltip on hover). Pruning first keeps the lock-held work bounded.
         self.system
             .refresh_processes(ProcessesToUpdate::All, true);
         let live: HashSet<u32> = self.system.processes().keys().map(|p| p.as_u32()).collect();
         self.netproc.retain_pids(&live);
 
-        let snapshot = self.netproc.counts_snapshot();
+        // Sum a fixed window of wall-clock time, held back far enough that
+        // ETW has delivered it. Because bytes are bucketed by event timestamp,
+        // this window covers the same real second no matter when the batch
+        // carrying it happened to arrive.
+        let window = RATE_WINDOW_MS / netproc::BUCKET_MS;
+        let to = netproc::now_bucket().saturating_sub(DELIVERY_LAG_MS / netproc::BUCKET_MS);
+        let totals = self.netproc.totals_in(to.saturating_sub(window), to);
+        let dt = (window * netproc::BUCKET_MS) as f64 / 1000.0;
 
         let mut entries: Vec<NetProcEntry> = Vec::new();
-        for (&pid, &(sent, recv)) in &snapshot {
-            let (psent, precv) = self.prev_proc_counts.get(&pid).copied().unwrap_or((sent, recv));
-            let up = (sent.saturating_sub(psent) as f64 / dt) as u64;
-            let down = (recv.saturating_sub(precv) as f64 / dt) as u64;
+        for (&pid, &(sent, recv)) in &totals {
+            let up = per_sec(sent, dt);
+            let down = per_sec(recv, dt);
             if up == 0 && down == 0 {
                 continue;
             }
@@ -168,9 +185,6 @@ impl MonitorState {
                 .unwrap_or_else(|| format!("PID {pid}"));
             entries.push(NetProcEntry { name, up_bps: up, down_bps: down });
         }
-
-        // Snapshot is already bounded to live PIDs, so no extra retain needed.
-        self.prev_proc_counts = snapshot;
 
         NetProcInfo {
             available: true,
@@ -213,7 +227,6 @@ impl MonitorState {
             self.last_etw_restart = now;
             self.prev_events_seen = 0;
             self.consec_starved = 0;
-            self.prev_proc_counts.clear();
         }
     }
 
@@ -235,6 +248,11 @@ impl MonitorState {
 /// Bytes transferred since last sample. `saturating_sub` guards counter resets.
 fn bps_delta(prev: u64, current: u64) -> u64 {
     current.saturating_sub(prev)
+}
+
+/// Turn a byte delta observed over `dt` seconds into bytes per second.
+fn per_sec(bytes: u64, dt: f64) -> u64 {
+    (bytes as f64 / dt).round() as u64
 }
 
 /// Pick the default interface: prefer Wi-Fi, then first non-loopback, then first.
@@ -276,6 +294,15 @@ mod tests {
     #[test]
     fn bps_delta_handles_counter_reset() {
         assert_eq!(bps_delta(2000, 100), 0);
+    }
+
+    #[test]
+    fn per_sec_normalises_the_interval() {
+        assert_eq!(per_sec(1000, 1.0), 1000);
+        // A stretched sample must not read as a spike.
+        assert_eq!(per_sec(2000, 2.0), 1000);
+        // Nor a short one as a burst.
+        assert_eq!(per_sec(500, 0.5), 1000);
     }
 
     #[test]
