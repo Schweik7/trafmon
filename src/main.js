@@ -38,10 +38,17 @@ setOpacity(parseFloat(localStorage.getItem('opacity')) || 1);
 const savedLang = localStorage.getItem('lang') || 'zh';
 invoke('set_language', { lang: savedLang }).catch(() => {});
 
+// ── Loopback traffic (persisted; off by default). Counting it bills a proxied
+// download to both the app and the proxy, so per-process rates exclude it
+// unless asked. Sync the tray tick on startup, same as the language. ──
+const savedLoopback = localStorage.getItem('loopback') === '1';
+invoke('set_include_loopback', { enabled: savedLoopback }).catch(() => {});
+
 // ── Tray -> frontend events ──
 listen('toggle-theme', () => toggleTheme());
 listen('set-opacity', (e) => setOpacity(e.payload));
 listen('set-lang', (e) => localStorage.setItem('lang', e.payload));
+listen('set-loopback', (e) => localStorage.setItem('loopback', e.payload ? '1' : '0'));
 
 // ── Left-drag to move; middle-click cycles network interface ──
 widget.addEventListener('mousedown', (e) => {

@@ -58,6 +58,10 @@ pub struct MonitorState {
     prev_tx: HashMap<String, u64>,
     netproc: NetProc,
     last_net_sample: Instant,
+    /// Whether per-process rates include traffic that never left the machine.
+    /// Off by default: the popup is headed by the selected NIC, and counting
+    /// loopback bills a proxied download to both the app and the proxy.
+    include_loopback: bool,
     /// Combined up + down bps on the selected interface, captured by the most
     /// recent `refresh_net`. Used by the ETW heartbeat to decide whether
     /// "no events" means the network is idle or the trace has died.
@@ -92,6 +96,7 @@ impl MonitorState {
             prev_tx,
             netproc: netproc::start(),
             last_net_sample: now,
+            include_loopback: false,
             last_iface_bps: 0,
             netproc_started_at: now,
             last_etw_restart: now,
@@ -168,7 +173,9 @@ impl MonitorState {
         // carrying it happened to arrive.
         let window = RATE_WINDOW_MS / netproc::BUCKET_MS;
         let to = netproc::now_bucket().saturating_sub(DELIVERY_LAG_MS / netproc::BUCKET_MS);
-        let totals = self.netproc.totals_in(to.saturating_sub(window), to);
+        let totals =
+            self.netproc
+                .totals_in(to.saturating_sub(window), to, self.include_loopback);
         let dt = (window * netproc::BUCKET_MS) as f64 / 1000.0;
 
         let mut entries: Vec<NetProcEntry> = Vec::new();
@@ -232,6 +239,10 @@ impl MonitorState {
 
     pub fn set_interface(&mut self, name: String) {
         self.selected_iface = name;
+    }
+
+    pub fn set_include_loopback(&mut self, include: bool) {
+        self.include_loopback = include;
     }
 
     pub fn interface_list(&self) -> Vec<String> {

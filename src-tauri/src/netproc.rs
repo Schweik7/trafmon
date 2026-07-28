@@ -12,6 +12,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use ferrisetw::EventRecord;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +52,11 @@ struct Bucket {
     index: u64,
     sent: u64,
     recv: u64,
+    /// The part of `sent` / `recv` that never reached a NIC (one endpoint was
+    /// a loopback address). Kept as a subset rather than a separate bucket so
+    /// the UI can include or exclude it without restarting the trace.
+    lo_sent: u64,
+    lo_recv: u64,
 }
 
 /// Per-PID ring of buckets, indexed by `bucket_index % BUCKETS`.
@@ -84,18 +90,28 @@ pub struct NetProc {
 impl NetProc {
     /// Bytes per PID whose *event timestamps* fall in bucket range `[from, to)`.
     ///
+    /// With `loopback` false, traffic that never reached a NIC is left out —
+    /// otherwise a transfer through a local proxy is counted twice, once for
+    /// the app talking to 127.0.0.1 and once for the proxy talking to the
+    /// internet.
+    ///
     /// Summing under the lock (rather than cloning the map, as the cumulative
     /// version used to) keeps the lock-held work proportional to live PIDs and
     /// the returned map to PIDs that actually moved bytes in the window.
-    pub fn totals_in(&self, from: u64, to: u64) -> HashMap<u32, (u64, u64)> {
+    pub fn totals_in(&self, from: u64, to: u64, loopback: bool) -> HashMap<u32, (u64, u64)> {
         let rings = self.rings.lock().unwrap();
         let mut out = HashMap::new();
         for (&pid, ring) in rings.iter() {
             let (mut sent, mut recv) = (0u64, 0u64);
             for b in ring {
                 if b.index >= from && b.index < to {
-                    sent += b.sent;
-                    recv += b.recv;
+                    if loopback {
+                        sent += b.sent;
+                        recv += b.recv;
+                    } else {
+                        sent += b.sent.saturating_sub(b.lo_sent);
+                        recv += b.recv.saturating_sub(b.lo_recv);
+                    }
                 }
             }
             if sent > 0 || recv > 0 {
@@ -200,6 +216,15 @@ pub fn start() -> NetProc {
 
                     events_cb.fetch_add(1, Ordering::Relaxed);
 
+                    // Either endpoint being loopback means this never reached a
+                    // NIC. Both ends are local, so such a transfer shows up
+                    // once for each of the two processes involved.
+                    let is_loopback = matches!(
+                        parser.try_parse::<IpAddr>("daddr"), Ok(a) if a.is_loopback()
+                    ) || matches!(
+                        parser.try_parse::<IpAddr>("saddr"), Ok(a) if a.is_loopback()
+                    );
+
                     // File the bytes under the moment they were actually sent
                     // or received, not the moment this batch reached us.
                     let bucket = bucket_of(record.raw_timestamp().max(0) as u64);
@@ -209,12 +234,19 @@ pub fn start() -> NetProc {
                     let slot = &mut ring[(bucket % BUCKETS as u64) as usize];
                     if slot.index != bucket {
                         // Slot still holds a period BUCKETS ago; start it over.
-                        *slot = Bucket { index: bucket, sent: 0, recv: 0 };
+                        *slot = Bucket { index: bucket, ..Bucket::default() };
                     }
+                    let size = size as u64;
                     if is_send {
-                        slot.sent += size as u64;
+                        slot.sent += size;
+                        if is_loopback {
+                            slot.lo_sent += size;
+                        }
                     } else {
-                        slot.recv += size as u64;
+                        slot.recv += size;
+                        if is_loopback {
+                            slot.lo_recv += size;
+                        }
                     }
                 })
                 .build();

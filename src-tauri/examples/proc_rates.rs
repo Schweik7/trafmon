@@ -14,8 +14,17 @@ fn kb(bps: u64) -> String {
 }
 
 fn main() {
+    // `--loopback` counts traffic that never reached a NIC, matching the tray
+    // entry of the same name.
+    let loopback = std::env::args().any(|a| a == "--loopback");
+
     let mut state = MonitorState::new();
-    println!("interface: {}\n", state.current_interface());
+    state.set_include_loopback(loopback);
+    println!(
+        "interface: {}   loopback: {}\n",
+        state.current_interface(),
+        if loopback { "counted" } else { "excluded" }
+    );
     println!("  t(s)   nic_down    nic_up   top processes (down/up)");
 
     let started = Instant::now();

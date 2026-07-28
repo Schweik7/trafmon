@@ -57,6 +57,20 @@ fn set_interface(name: String, state: State<'_, SharedState>) {
     state.lock().unwrap().set_interface(name);
 }
 
+/// Include or exclude traffic that never reached a NIC. Called by the frontend
+/// on startup to restore the persisted choice (and so the tray tick matches),
+/// and by the tray entry itself.
+#[tauri::command]
+fn set_include_loopback(app: AppHandle, enabled: bool) {
+    app.state::<SharedState>()
+        .lock()
+        .unwrap()
+        .set_include_loopback(enabled);
+    if let Some(ui) = app.try_state::<TrayUi>() {
+        let _ = ui.loopback.set_checked(enabled);
+    }
+}
+
 /// Position the detail popup adjacent to the main widget, picking the side with
 /// room so a corner-docked widget still shows its panel fully on-screen.
 /// `panel_w`/`panel_h` are physical pixels.
@@ -248,6 +262,7 @@ struct TrayUi {
     lang_zh: CheckMenuItem<Wry>,
     lang_en: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
+    loopback: CheckMenuItem<Wry>,
     is_en: AtomicBool,
 }
 
@@ -276,6 +291,11 @@ fn apply_language(ui: &TrayUi, en: bool) {
     } else {
         "开机启动"
     });
+    let _ = ui.loopback.set_text(if en {
+        "Count loopback traffic"
+    } else {
+        "计入本地回环流量"
+    });
     let _ = ui.lang_zh.set_checked(!en);
     let _ = ui.lang_en.set_checked(en);
     ui.is_en.store(en, Ordering::Relaxed);
@@ -297,6 +317,7 @@ pub fn run() {
         .manage(Mutex::new(MonitorState::new()) as SharedState)
         .invoke_handler(tauri::generate_handler![
             set_interface,
+            set_include_loopback,
             show_detail,
             hide_detail,
             place_detail,
@@ -382,6 +403,12 @@ pub fn run() {
                 .checked(autostart_enabled)
                 .build(app)?;
 
+            // Off by default; the frontend restores the persisted choice on
+            // startup via `set_include_loopback`.
+            let loopback = CheckMenuItemBuilder::with_id("loopback", "计入本地回环流量")
+                .checked(false)
+                .build(app)?;
+
             let menu = MenuBuilder::new(app)
                 .item(&toggle)
                 .item(&nic_menu)
@@ -389,6 +416,7 @@ pub fn run() {
                 .item(&theme)
                 .item(&lang_menu)
                 .item(&autostart)
+                .item(&loopback)
                 .separator()
                 .item(&relaunch)
                 .separator()
@@ -409,6 +437,7 @@ pub fn run() {
                 lang_zh: lang_zh.clone(),
                 lang_en: lang_en.clone(),
                 autostart: autostart.clone(),
+                loopback: loopback.clone(),
                 is_en: AtomicBool::new(false),
             });
 
@@ -449,6 +478,17 @@ pub fn run() {
                                 .autostart
                                 .set_checked(mgr.is_enabled().unwrap_or(target));
                         }
+                    } else if id == "loopback" {
+                        // The tick was toggled by the click itself; follow it.
+                        let enabled = app
+                            .try_state::<TrayUi>()
+                            .and_then(|ui| ui.loopback.is_checked().ok())
+                            .unwrap_or(false);
+                        app.state::<SharedState>()
+                            .lock()
+                            .unwrap()
+                            .set_include_loopback(enabled);
+                        let _ = app.emit("set-loopback", enabled);
                     } else if id == "relaunch" {
                         relaunch_as_admin(app);
                     } else if id == "toggle" {
