@@ -2,7 +2,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  --radius: 12px;
+  --radius: 10px;
   --font: 'Segoe UI', system-ui, sans-serif;
   --trans: 0.2s ease;
 }
@@ -46,41 +46,44 @@ html, body {
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   transition: background var(--trans);
-  padding: 8px 10px;
+  padding: 5px 7px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 1px;
+  gap: 2px;
 }
 
 /* ── Two aligned rows: [arrow] [right-aligned value] [unit] ── */
 .net-row {
   display: grid;
-  grid-template-columns: 15px 1fr 38px;
+  grid-template-columns: 12px 1fr 28px;
   align-items: center;
-  column-gap: 7px;
-  height: 26px;
+  column-gap: 4px;
+  height: 19px;
 }
 
 .arrow {
-  width: 15px;
-  height: 15px;
+  width: 12px;
+  height: 12px;
   fill: var(--fg);
 }
 
 .value {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  line-height: 1;
   text-align: right;
-  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
 .unit {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   color: var(--muted);
   text-align: left;
+  white-space: nowrap;
 }
 
 /* ── Detail popup window ── */

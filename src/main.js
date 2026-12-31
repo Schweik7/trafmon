@@ -44,11 +44,16 @@ invoke('set_language', { lang: savedLang }).catch(() => {});
 const savedLoopback = localStorage.getItem('loopback') === '1';
 invoke('set_include_loopback', { enabled: savedLoopback }).catch(() => {});
 
+// ── Auto-hide during fullscreen games / videos (persisted; on by default). ──
+const savedAutoHide = localStorage.getItem('autoHideFullscreen') !== '0';
+invoke('set_auto_hide_fullscreen', { enabled: savedAutoHide }).catch(() => {});
+
 // ── Tray -> frontend events ──
 listen('toggle-theme', () => toggleTheme());
 listen('set-opacity', (e) => setOpacity(e.payload));
 listen('set-lang', (e) => localStorage.setItem('lang', e.payload));
 listen('set-loopback', (e) => localStorage.setItem('loopback', e.payload ? '1' : '0'));
+listen('set-auto-hide', (e) => localStorage.setItem('autoHideFullscreen', e.payload ? '1' : '0'));
 
 // ── Left-drag to move; middle-click cycles network interface ──
 widget.addEventListener('mousedown', (e) => {

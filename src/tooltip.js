@@ -1,7 +1,5 @@
 const { invoke } = window.__TAURI__.core;
-const { getCurrentWindow, LogicalSize } = window.__TAURI__.window;
 const { listen } = window.__TAURI__.event;
-const appWindow = getCurrentWindow();
 
 const WIDTH = 230;
 
@@ -37,11 +35,24 @@ function fmtShort(bps) {
   return bps + ' B';
 }
 
+function measureContentHeight() {
+  const style = getComputedStyle(tip);
+  const chromeY =
+    parseFloat(style.borderTopWidth) +
+    parseFloat(style.borderBottomWidth) +
+    parseFloat(style.paddingTop) +
+    parseFloat(style.paddingBottom);
+  const headRect = head.getBoundingClientRect();
+  const listRect = list.getBoundingClientRect();
+  return Math.max(1, Math.ceil(listRect.bottom - headRect.top + chromeY));
+}
+
 async function resizeToContent() {
-  const height = Math.ceil(tip.scrollHeight);
-  await appWindow.setSize(new LogicalSize(WIDTH, height));
-  // Let the backend re-pick which side of the widget to open on, now that the
-  // panel's size is known (so a corner-docked widget stays fully on-screen).
+  if (!latest) return;
+  const height = measureContentHeight();
+  // Let the backend resize AND position the popup in physical pixels using the
+  // main widget's monitor DPI, avoiding wrong-monitor LogicalSize scaling when
+  // moving across mixed-DPI displays.
   await invoke('place_detail', { width: WIDTH, height });
 }
 
@@ -98,7 +109,7 @@ function render(info) {
 listen('net-procs', async (e) => {
   latest = e.payload;
   render(latest);
-  // `scrollHeight` is meaningless while hidden; resize when it comes back.
+  // Layout measurements are meaningless while hidden; resize when shown.
   if (!document.hidden) await resizeToContent();
 });
 

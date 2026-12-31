@@ -4,7 +4,9 @@ pub mod monitor;
 pub mod netproc;
 
 use monitor::{MonitorState, SharedState};
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{
@@ -12,11 +14,390 @@ use tauri::menu::{
     SubmenuBuilder,
 };
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, Wry};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewWindow,
+    WindowEvent, Wry,
+};
 use tauri_plugin_autostart::ManagerExt;
 
 /// How often both displays are sampled.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Compact logical size of the main widget. We strip `WS_CAPTION` / `WS_SYSMENU`
+/// on Windows (making it a `WS_POPUP` widget) so Windows never clamps the width
+/// up to `SM_CXMIN` (131-136 logical px).
+/// Width 100 matches CSS: border(2) + padding(14) + arrow(12) + gap(4) +
+/// value(36, fits "999.9" @ 13px) + gap(4) + unit(28, fits "MB/s" @ 11px).
+/// Height 52 matches CSS: border(2) + padding(10) + rows(19 + 2 + 19).
+const MAIN_LOGICAL_W: f64 = 100.0;
+const MAIN_LOGICAL_H: f64 = 52.0;
+const DETAIL_LOGICAL_W: f64 = 230.0;
+const DETAIL_DEFAULT_H: f64 = 120.0;
+const FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowPos {
+    x: i32,
+    y: i32,
+}
+
+/// Persisted main-window position (physical pixels) with debounced saving.
+struct WindowPosStore {
+    path: Option<PathBuf>,
+    latest: Mutex<Option<WindowPos>>,
+    restored: AtomicBool,
+    save_gen: AtomicU64,
+}
+
+/// Last known logical size of the detail popup, so `show_detail` can size it
+/// accurately for the main widget's monitor DPI before showing it.
+struct DetailSize(Mutex<(f64, f64)>);
+
+/// Visibility & fullscreen auto-hide state.
+/// Tracking `user_hidden` separately from `auto_hidden` ensures leaving a
+/// fullscreen game or video never overrides a manual tray "Hide".
+struct FullscreenState {
+    enabled: AtomicBool,
+    user_hidden: AtomicBool,
+    auto_hidden: AtomicBool,
+}
+
+/// Remove `WS_CAPTION`, `WS_SYSMENU`, `WS_THICKFRAME`, and min/max box flags
+/// from the widget window and mark it `WS_POPUP` so Windows does not enforce
+/// `SM_CXMIN` (minimum caption width of ~131-136 logical px).
+fn make_borderless_popup(w: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    let Ok(raw) = w.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw.0);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let strip = WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+        let new_style = (style & !strip) | WS_POPUP.0;
+        if new_style != style {
+            SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Returns true when a foreign foreground window is running fullscreen on the
+/// same monitor as `main_hwnd` (covering borderless/exclusive games and video
+/// players while ignoring desktop, taskbar, and normal maximized windows).
+fn is_foreground_fullscreen(main_hwnd_raw: *mut core::ffi::c_void) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, IsZoomed,
+    };
+
+    let main_hwnd = HWND(main_hwnd_raw);
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == std::process::id() {
+            return false;
+        }
+        if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+
+        // Ignore desktop and taskbar shell surfaces.
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_buf) as usize;
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+
+        // Only hide when the fullscreen window occupies the widget's monitor.
+        let main_mon = MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST);
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if main_mon.0.is_null() || main_mon != fg_mon {
+            return false;
+        }
+
+        // Direct3D exclusive fullscreen games.
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return true;
+            }
+        }
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(main_mon, &mut mi).as_bool() {
+            return false;
+        }
+        let rc_mon = mi.rcMonitor;
+        let rc_work = mi.rcWork;
+
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return false;
+        }
+
+        let covers_monitor = fg_rect.left <= rc_mon.left + 1
+            && fg_rect.top <= rc_mon.top + 1
+            && fg_rect.right >= rc_mon.right - 1
+            && fg_rect.bottom >= rc_mon.bottom - 1;
+        if !covers_monitor {
+            return false;
+        }
+
+        // If the taskbar is auto-hidden, a normal maximized window also fills
+        // rcMonitor — distinguish it by checking IsZoomed.
+        let work_fills_monitor = rc_work.left <= rc_mon.left + 2
+            && rc_work.top <= rc_mon.top + 2
+            && rc_work.right >= rc_mon.right - 2
+            && rc_work.bottom >= rc_mon.bottom - 2;
+        if work_fills_monitor && IsZoomed(fg).as_bool() {
+            return false;
+        }
+
+        true
+    }
+}
+
+/// Poll the foreground window lightly and auto-hide/restore the widget when a
+/// fullscreen game or video covers the widget's monitor.
+fn spawn_fullscreen_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("fullscreen-watch".into())
+        .spawn(move || loop {
+            std::thread::sleep(FULLSCREEN_POLL_INTERVAL);
+
+            let Some(fs) = app.try_state::<FullscreenState>() else {
+                continue;
+            };
+            if !fs.enabled.load(Ordering::Relaxed) {
+                if fs.auto_hidden.swap(false, Ordering::AcqRel)
+                    && !fs.user_hidden.load(Ordering::Acquire)
+                {
+                    let app_main = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Some(w) = app_main.get_webview_window("main") {
+                            let _ = w.show();
+                        }
+                    });
+                }
+                continue;
+            }
+            if fs.user_hidden.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let Some(main) = app.get_webview_window("main") else {
+                continue;
+            };
+            let Ok(raw_hwnd) = main.hwnd() else {
+                continue;
+            };
+            let fullscreen = is_foreground_fullscreen(raw_hwnd.0);
+            let was_auto_hidden = fs.auto_hidden.load(Ordering::Acquire);
+
+            if fullscreen && !was_auto_hidden {
+                fs.auto_hidden.store(true, Ordering::Release);
+                let app_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(d) = app_main.get_webview_window("detail") {
+                        let _ = d.hide();
+                    }
+                    if let Some(w) = app_main.get_webview_window("main") {
+                        let _ = w.hide();
+                    }
+                });
+            } else if !fullscreen && was_auto_hidden {
+                fs.auto_hidden.store(false, Ordering::Release);
+                let app_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let still_user_hidden = app_main
+                        .try_state::<FullscreenState>()
+                        .map(|s| s.user_hidden.load(Ordering::Acquire))
+                        .unwrap_or(false);
+                    if !still_user_hidden {
+                        if let Some(w) = app_main.get_webview_window("main") {
+                            let _ = w.show();
+                        }
+                    }
+                });
+            }
+        })
+        .ok();
+}
+
+fn is_valid_window_pos(pos: PhysicalPosition<i32>) -> bool {
+    pos.x > -10_000 && pos.y > -10_000
+}
+
+fn load_window_pos(path: &Path) -> Option<WindowPos> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<WindowPos>(&text).ok()
+}
+
+fn write_window_pos(path: &Path, pos: WindowPos) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(json) = serde_json::to_string(&pos) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::write(path, json.as_bytes());
+    }
+}
+
+/// Record the main window position and flush it to disk after a short debounce
+/// so dragging doesn't spam disk writes.
+fn schedule_save_window_pos(app: &AppHandle, pos: PhysicalPosition<i32>) {
+    if !is_valid_window_pos(pos) {
+        return;
+    }
+    let Some(store) = app.try_state::<WindowPosStore>() else {
+        return;
+    };
+    if !store.restored.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(path) = store.path.clone() else {
+        return;
+    };
+    let wp = WindowPos { x: pos.x, y: pos.y };
+    *store.latest.lock().unwrap() = Some(wp);
+    let my_gen = store.save_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let Some(store) = app_handle.try_state::<WindowPosStore>() else {
+            return;
+        };
+        if store.save_gen.load(Ordering::Acquire) == my_gen {
+            write_window_pos(&path, wp);
+        }
+    });
+}
+
+/// Synchronously persist the current (or last recorded) main-window position.
+fn flush_window_pos(app: &AppHandle) {
+    let Some(store) = app.try_state::<WindowPosStore>() else {
+        return;
+    };
+    let Some(path) = store.path.clone() else {
+        return;
+    };
+    let current = app.get_webview_window("main").and_then(|w| {
+        if w.is_visible().unwrap_or(false) {
+            w.outer_position()
+                .ok()
+                .filter(|p| is_valid_window_pos(*p))
+                .map(|p| WindowPos { x: p.x, y: p.y })
+        } else {
+            None
+        }
+    });
+    let pos = current.or_else(|| *store.latest.lock().unwrap());
+    if let Some(wp) = pos {
+        *store.latest.lock().unwrap() = Some(wp);
+        write_window_pos(&path, wp);
+    }
+}
+
+/// Squared distance from point `(px, py)` to rect `[rx, rx+rw] x [ry, ry+rh]`.
+fn dist_sq_to_rect(px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> i64 {
+    let cx = px.clamp(rx, rx + rw);
+    let cy = py.clamp(ry, ry + rh);
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+/// Clamp a saved physical position into the best matching monitor's work area
+/// (so an unplugged monitor never leaves the widget stranded off-screen), and
+/// return the clamped position plus that monitor's scale factor.
+fn resolve_restored_pos(w: &WebviewWindow, saved: WindowPos) -> (PhysicalPosition<i32>, f64) {
+    let monitors = w.available_monitors().unwrap_or_default();
+    if monitors.is_empty() {
+        let scale = w.scale_factor().unwrap_or(1.0);
+        return (PhysicalPosition::new(saved.x, saved.y), scale);
+    }
+
+    let best = monitors
+        .iter()
+        .min_by_key(|m| {
+            let wa = m.work_area();
+            let scale = m.scale_factor();
+            let win_w = (MAIN_LOGICAL_W * scale).round() as i64;
+            let win_h = (MAIN_LOGICAL_H * scale).round() as i64;
+            // Center of the saved widget rect.
+            let cx = saved.x as i64 + win_w / 2;
+            let cy = saved.y as i64 + win_h / 2;
+            dist_sq_to_rect(
+                cx,
+                cy,
+                wa.position.x as i64,
+                wa.position.y as i64,
+                wa.size.width as i64,
+                wa.size.height as i64,
+            )
+        })
+        .unwrap();
+
+    let wa = best.work_area();
+    let scale = best.scale_factor();
+    let win_w = (MAIN_LOGICAL_W * scale).round() as i32;
+    let win_h = (MAIN_LOGICAL_H * scale).round() as i32;
+    let max_x = (wa.position.x + wa.size.width as i32 - win_w).max(wa.position.x);
+    let max_y = (wa.position.y + wa.size.height as i32 - win_h).max(wa.position.y);
+    let x = saved.x.clamp(wa.position.x, max_x);
+    let y = saved.y.clamp(wa.position.y, max_y);
+    (PhysicalPosition::new(x, y), scale)
+}
+
+/// Enforce the main widget's exact physical size for `scale` so its aspect
+/// ratio never drifts across monitors or DPI changes.
+fn enforce_main_size(w: &WebviewWindow, scale: f64) {
+    let target = PhysicalSize::new(
+        (MAIN_LOGICAL_W * scale).round() as u32,
+        (MAIN_LOGICAL_H * scale).round() as u32,
+    );
+    if w.outer_size().ok() != Some(target) {
+        let _ = w.set_size(target);
+    }
+}
 
 /// Sample on a Rust-owned cadence and push the results to both windows.
 ///
@@ -71,6 +452,27 @@ fn set_include_loopback(app: AppHandle, enabled: bool) {
     }
 }
 
+/// Enable or disable auto-hiding during fullscreen games and videos. Called by
+/// the frontend on startup to restore the persisted preference and sync the
+/// tray tick.
+#[tauri::command]
+fn set_auto_hide_fullscreen(app: AppHandle, enabled: bool) {
+    if let Some(fs) = app.try_state::<FullscreenState>() {
+        fs.enabled.store(enabled, Ordering::Release);
+        if !enabled
+            && fs.auto_hidden.swap(false, Ordering::AcqRel)
+            && !fs.user_hidden.load(Ordering::Acquire)
+        {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+            }
+        }
+    }
+    if let Some(ui) = app.try_state::<TrayUi>() {
+        let _ = ui.auto_hide.set_checked(enabled);
+    }
+}
+
 /// Position the detail popup adjacent to the main widget, picking the side with
 /// room so a corner-docked widget still shows its panel fully on-screen.
 /// `panel_w`/`panel_h` are physical pixels.
@@ -122,24 +524,48 @@ fn place_detail_window(app: &AppHandle, panel_w: i32, panel_h: i32) {
     }
     x = x.clamp(wx, (work_right - panel_w).max(wx));
 
+    // Move onto the target monitor first so any WM_DPICHANGED fires before we
+    // enforce the exact physical size for the main widget's monitor DPI.
     let _ = detail.set_position(PhysicalPosition::new(x, y));
+    let target_size = PhysicalSize::new(panel_w.max(1) as u32, panel_h.max(1) as u32);
+    if detail.outer_size().ok() != Some(target_size) {
+        let _ = detail.set_size(target_size);
+    }
 }
 
-/// Show the detail popup, positioning it relative to the widget. The frontend
-/// calls `place_detail` again after it resizes to content.
+/// Show the detail popup, sized and positioned for the main widget's monitor
+/// DPI so it never flashes at the wrong scale on mixed-DPI setups.
 #[tauri::command]
 fn show_detail(app: AppHandle) {
-    let Some(detail) = app.get_webview_window("detail") else { return };
-    if let Ok(size) = detail.outer_size() {
-        place_detail_window(&app, size.width as i32, size.height as i32);
+    let Some(main) = app.get_webview_window("main") else { return };
+    if !main.is_visible().unwrap_or(false) {
+        return;
     }
+    let Some(detail) = app.get_webview_window("detail") else { return };
+    let (logical_w, logical_h) = app
+        .try_state::<DetailSize>()
+        .map(|s| *s.0.lock().unwrap())
+        .unwrap_or((DETAIL_LOGICAL_W, DETAIL_DEFAULT_H));
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    place_detail_window(
+        &app,
+        (logical_w * scale).round() as i32,
+        (logical_h * scale).round() as i32,
+    );
     let _ = detail.set_ignore_cursor_events(true);
     let _ = detail.show();
 }
 
-/// Reposition the detail popup for its current content size (logical pixels).
+/// Resize and reposition the detail popup for its current content size (logical
+/// pixels) using the main widget's monitor DPI.
 #[tauri::command]
 fn place_detail(app: AppHandle, width: f64, height: f64) {
+    if let Some(s) = app.try_state::<DetailSize>() {
+        *s.0.lock().unwrap() = (width, height);
+    }
     let scale = app
         .get_webview_window("main")
         .and_then(|w| w.scale_factor().ok())
@@ -263,6 +689,7 @@ struct TrayUi {
     lang_en: CheckMenuItem<Wry>,
     autostart: CheckMenuItem<Wry>,
     loopback: CheckMenuItem<Wry>,
+    auto_hide: CheckMenuItem<Wry>,
     is_en: AtomicBool,
 }
 
@@ -296,6 +723,11 @@ fn apply_language(ui: &TrayUi, en: bool) {
     } else {
         "计入本地回环流量"
     });
+    let _ = ui.auto_hide.set_text(if en {
+        "Auto-hide in fullscreen"
+    } else {
+        "全屏时自动隐藏"
+    });
     let _ = ui.lang_zh.set_checked(!en);
     let _ = ui.lang_en.set_checked(en);
     ui.is_en.store(en, Ordering::Relaxed);
@@ -312,18 +744,84 @@ fn set_language(app: AppHandle, lang: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(Mutex::new(MonitorState::new()) as SharedState)
+        .manage(DetailSize(Mutex::new((DETAIL_LOGICAL_W, DETAIL_DEFAULT_H))))
+        .manage(FullscreenState {
+            enabled: AtomicBool::new(true),
+            user_hidden: AtomicBool::new(false),
+            auto_hidden: AtomicBool::new(false),
+        })
         .invoke_handler(tauri::generate_handler![
             set_interface,
             set_include_loopback,
+            set_auto_hide_fullscreen,
             show_detail,
             hide_detail,
             place_detail,
             set_language,
         ])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Moved(pos) => {
+                    if window.is_visible().unwrap_or(false) {
+                        schedule_save_window_pos(window.app_handle(), *pos);
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    // Defer slightly so Win32 finishes applying WM_DPICHANGED
+                    // before we correct any aspect-ratio drift.
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let app_main = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Some(w) = app_main.get_webview_window("main") {
+                                if let Ok(scale) = w.scale_factor() {
+                                    enforce_main_size(&w, scale);
+                                }
+                            }
+                        });
+                    });
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
+            // Initialize window-position persistence and restore saved spot.
+            let state_path = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .map(|d| d.join("window-state.json"));
+            let saved_pos = state_path.as_deref().and_then(load_window_pos);
+            app.manage(WindowPosStore {
+                path: state_path,
+                latest: Mutex::new(saved_pos),
+                restored: AtomicBool::new(false),
+                save_gen: AtomicU64::new(0),
+            });
+
+            if let Some(main) = app.get_webview_window("main") {
+                // Convert to a borderless WS_POPUP window before sizing so
+                // Windows does not clamp width up to SM_CXMIN.
+                make_borderless_popup(&main);
+                if let Some(saved) = saved_pos {
+                    let (pos, target_scale) = resolve_restored_pos(&main, saved);
+                    let _ = main.set_position(pos);
+                    enforce_main_size(&main, target_scale);
+                } else if let Ok(scale) = main.scale_factor() {
+                    enforce_main_size(&main, scale);
+                }
+                if let Some(store) = app.try_state::<WindowPosStore>() {
+                    store.restored.store(true, Ordering::Release);
+                }
+            }
+
             // Snapshot interfaces for the tray submenu.
             let (ifaces, current) = {
                 let st = app.state::<SharedState>();
@@ -409,6 +907,12 @@ pub fn run() {
                 .checked(false)
                 .build(app)?;
 
+            // On by default; hides the widget while games or fullscreen videos
+            // occupy its monitor.
+            let auto_hide = CheckMenuItemBuilder::with_id("auto_hide", "全屏时自动隐藏")
+                .checked(true)
+                .build(app)?;
+
             let menu = MenuBuilder::new(app)
                 .item(&toggle)
                 .item(&nic_menu)
@@ -416,6 +920,7 @@ pub fn run() {
                 .item(&theme)
                 .item(&lang_menu)
                 .item(&autostart)
+                .item(&auto_hide)
                 .item(&loopback)
                 .separator()
                 .item(&relaunch)
@@ -438,6 +943,7 @@ pub fn run() {
                 lang_en: lang_en.clone(),
                 autostart: autostart.clone(),
                 loopback: loopback.clone(),
+                auto_hide: auto_hide.clone(),
                 is_en: AtomicBool::new(false),
             });
 
@@ -452,6 +958,7 @@ pub fn run() {
                 .on_menu_event(move |app, event| {
                     let id = event.id().as_ref();
                     if id == "quit" {
+                        flush_window_pos(app);
                         app.exit(0);
                     } else if id == "about" {
                         let en = app
@@ -489,13 +996,42 @@ pub fn run() {
                             .unwrap()
                             .set_include_loopback(enabled);
                         let _ = app.emit("set-loopback", enabled);
+                    } else if id == "auto_hide" {
+                        let enabled = app
+                            .try_state::<TrayUi>()
+                            .and_then(|ui| ui.auto_hide.is_checked().ok())
+                            .unwrap_or(true);
+                        if let Some(fs) = app.try_state::<FullscreenState>() {
+                            fs.enabled.store(enabled, Ordering::Release);
+                            if !enabled
+                                && fs.auto_hidden.swap(false, Ordering::AcqRel)
+                                && !fs.user_hidden.load(Ordering::Acquire)
+                            {
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.show();
+                                }
+                            }
+                        }
+                        let _ = app.emit("set-auto-hide", enabled);
                     } else if id == "relaunch" {
+                        flush_window_pos(app);
                         relaunch_as_admin(app);
                     } else if id == "toggle" {
                         if let Some(w) = app.get_webview_window("main") {
                             if w.is_visible().unwrap_or(true) {
+                                if let Some(fs) = app.try_state::<FullscreenState>() {
+                                    fs.user_hidden.store(true, Ordering::Release);
+                                    fs.auto_hidden.store(false, Ordering::Release);
+                                }
+                                if let Some(d) = app.get_webview_window("detail") {
+                                    let _ = d.hide();
+                                }
                                 let _ = w.hide();
                             } else {
+                                if let Some(fs) = app.try_state::<FullscreenState>() {
+                                    fs.user_hidden.store(false, Ordering::Release);
+                                    fs.auto_hidden.store(false, Ordering::Release);
+                                }
                                 let _ = w.show();
                                 let _ = w.set_focus();
                             }
@@ -527,6 +1063,10 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
+                        if let Some(fs) = app.try_state::<FullscreenState>() {
+                            fs.user_hidden.store(false, Ordering::Release);
+                            fs.auto_hidden.store(false, Ordering::Release);
+                        }
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
                             let _ = w.set_focus();
@@ -536,9 +1076,16 @@ pub fn run() {
                 .build(app)?;
 
             spawn_sampler(app.handle().clone());
+            spawn_fullscreen_watcher(app.handle().clone());
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            flush_window_pos(app_handle);
+        }
+    });
 }
